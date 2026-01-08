@@ -1,0 +1,13 @@
+name: studytime
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - numpy
+  - scikit-learn
+  - pydantic
+  - pyyaml
+  - matplotlib
+  - tqdm
+  - joblib

@@ -1,0 +1,277 @@
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{float}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+\graphicspath{{{report_figs/}}}
+
+\title{\textbf{StudyTime: Learning to Allocate Study Time with a Simulator and Supervised Surrogates}}
+\author{Charbel \\ \small Advanced Programming (Fall 2025), HEC Lausanne \\ \small Student ID: [Student ID]}
+\date{January 03, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Before an exam, students have a limited number of hours and must decide how to split this budget across multiple topics.
+This project studies \emph{study-time allocation} under two realistic effects: \textbf{diminishing returns} (it becomes harder to improve a topic that is already well-mastered) and \textbf{forgetting} (topics decay when not practiced).
+I built an object-oriented simulator that generates synthetic ``students'' (topic parameter vectors), and I used a dynamic-programming planner as an \emph{approximate oracle} to label a dataset of optimal allocations.
+Then, I trained supervised learning models (Random Forest, Gradient Boosting, MLP) to predict these oracle allocations from topic parameters.
+Finally, I compared classic heuristic policies (uniform, proportional-to-difficulty, greedy) against two learned policies derived from the gradient-boosting surrogate.
+Experiments on a dataset of 2,000 synthetic instances (3 topics, budget 40) show that the supervised models achieve very low prediction error on allocation shares (MAE $\approx$ 0.009--0.011), while policy-level performance strongly depends on how predicted shares are converted into a slot-by-slot schedule. The results highlight a key lesson: \emph{good supervised accuracy does not automatically translate into good sequential decision performance} when forgetting dynamics are present.
+\end{abstract}
+
+\section{Introduction}
+Studying is an allocation problem: given a limited time budget, which topic should I study next?
+In practice, two effects complicate the decision:
+(i) returns diminish as mastery increases (going from 0\% to 20\% is usually faster than going from 80\% to 100\%), and
+(ii) forgetting causes topics to decay when they are not revisited.
+The goal of this project is to build a small but complete machine-learning pipeline around this question:
+\emph{can we learn a good study-time allocation strategy from synthetic simulator data?}
+
+The project follows the course rulebook pattern \emph{Research Question $\rightarrow$ Data $\rightarrow$ Models $\rightarrow$ Evaluation}.
+To keep everything reproducible, I generate all data from the simulator with fixed random seeds, and \texttt{python main.py} runs the complete pipeline end-to-end.
+
+\subsection{Contributions}
+\begin{itemize}[leftmargin=*]
+    \item An OOP simulator for learning/forgetting dynamics across multiple topics.
+    \item A dynamic-programming planner used as an \emph{approximate oracle} to produce labels for supervised learning.
+    \item A synthetic dataset generator and a training script that fits multiple ML models and reports metrics.
+    \item An evaluation suite that compares baselines and learned policies using score and regret plots.
+\end{itemize}
+
+\section{Research Question and Related Work}
+\textbf{Research question.} Given topic parameters (difficulty, forgetting rate, diminishing-returns shape, initial mastery) and a fixed time budget, how should a student allocate study slots across topics to maximize the final total score?
+
+This is related to (i) classical forgetting-curve ideas in psychology (e.g., Ebbinghaus' early work on retention) and (ii) sequential decision-making / planning, where dynamic programming is a standard way to compute optimal policies in discretized state spaces.
+From a machine-learning viewpoint, the project uses \emph{imitation learning} in a simple form: we train supervised models to imitate the oracle's allocations, similar in spirit to learning-to-optimize approaches where a model predicts a good solution from problem features.
+
+\section{Methodology}
+\subsection{Simulator}
+Each instance consists of $N$ topics and a time budget $B$ (discrete slots).
+Topic $i$ has parameters:
+initial mastery $m_i(0)\in[0,1]$, difficulty $d_i>0$, forgetting rate $\delta_i\in[0,1]$, and diminishing-returns shape $s_i\ge 1$.
+At each time step $t=0,\dots,B-1$, the policy chooses one topic $a_t\in\{1,\dots,N\}$ to study.
+
+The simulator updates masteries as follows (matching the implementation in \texttt{studytime\_blotto/simulator.py}):
+\begin{align}
+\text{if } a_t=i:\quad m_i(t+1) &= \min\Big(1,\; m_i(t) + \frac{\eta}{d_i}\,(1-m_i(t))^{s_i}\Big), \\
+\text{if } a_t\neq j:\quad m_j(t+1) &= m_j(t)\,(1-\delta_j),
+\end{align}
+where $\eta>0$ is a global learning-rate constant.
+
+The \textbf{final score} of a schedule is the sum of the final masteries:
+\begin{equation}
+\text{Score} = \sum_{i=1}^N m_i(B).
+\end{equation}
+
+\subsection{Approximate Oracle via Dynamic Programming}
+To train supervised models, I need ground-truth targets.
+I implemented a dynamic-programming (DP) planner that approximates the optimal schedule by discretizing each mastery value to a small grid (default 11 bins: $0.0,0.1,\dots,1.0$).
+The DP searches over the discretized state space and returns a near-optimal action sequence.
+I then convert this sequence into \textbf{allocation shares} $y\in\mathbb{R}^N$ where $y_i$ is the fraction of time slots spent on topic $i$ (so $\sum_i y_i = 1$).
+
+\paragraph{Note on ``oracle'' and negative regret.}
+Because the DP operates on a discretized state space and the conversion from shares to schedules can introduce rounding, this oracle is an \emph{approximation}.
+In some settings, simple heuristics can slightly outperform the DP solution, leading to \emph{negative regret} (discussed in Section~\ref{sec:results}).
+I keep the DP as a consistent reference point, but I treat this as a limitation and a clear direction for improvement (finer grids or direct sequence supervision).
+
+\subsection{Synthetic Dataset}
+Each synthetic sample corresponds to one simulated ``student'':
+\begin{itemize}[leftmargin=*]
+    \item Features $X$: concatenation of topic parameters $(m_0, d, \delta, s)$ for all topics, plus the budget $B$.
+    \item Targets $y$: oracle allocation shares (fraction of slots per topic).
+\end{itemize}
+With $N=3$ topics, the feature vector has $4N+1=13$ dimensions and $y\in\mathbb{R}^3$.
+
+In the final experiment I generated 2,000 labeled instances (see \texttt{scripts/generate\_data.py}) and split them into train/test sets (80/20, fixed \texttt{random\_state=0}).
+
+\subsection{Supervised Models}
+I trained three regressors to predict $y$ from $X$:
+Random Forest (RF), Gradient Boosting Regressor (GBRT), and a Multi-Layer Perceptron (MLP).
+Since scikit-learn's GBRT is single-output, I wrap it in \texttt{MultiOutputRegressor} when needed.
+
+The main supervised metric is mean absolute error (MAE) on allocation shares:
+\begin{equation}
+\text{MAE}(y,\hat y) = \frac{1}{N}\sum_{i=1}^N |y_i-\hat y_i|.
+\end{equation}
+
+\subsection{Policies and Evaluation Metrics}
+Policies are evaluated by running the simulator for $B=40$ steps and computing the achieved score.
+I report:
+\begin{itemize}[leftmargin=*]
+    \item Mean score across $n_{eval}=300$ evaluation instances.
+    \item Regret defined as
+    \begin{equation}
+    \text{regret} = \text{Score}_{\text{oracle}} - \text{Score}_{\text{policy}}.
+    \end{equation}
+\end{itemize}
+
+I compare:
+\begin{enumerate}[leftmargin=*]
+    \item \textbf{Uniform}: cycle evenly across topics.
+    \item \textbf{Proportional-to-difficulty}: allocate more time to topics with higher difficulty.
+    \item \textbf{Greedy marginal gain}: at each step, choose the topic with the highest one-step improvement.
+    \item \textbf{Learned (GBRT shares)}: predict shares with GBRT, then convert to a schedule.
+    \item \textbf{Learned greedy + GBRT}: a hybrid that uses the GBRT surrogate inside a greedy procedure.
+\end{enumerate}
+
+\section{Implementation}
+The project is organized as a small Python package (\texttt{studytime\_blotto/}) plus scripts for data generation, training, and evaluation.
+The entry point \texttt{main.py} runs the full pipeline:
+\begin{enumerate}[leftmargin=*]
+    \item Generate a dataset (\texttt{dataset.jsonl}).
+    \item Train models and save artifacts (\texttt{*.joblib} + \texttt{train\_report.json}).
+    \item Evaluate policies and save summary + figures (\texttt{eval\_summary.json} + PNG plots).
+\end{enumerate}
+
+A practical challenge was \textbf{multi-output regression}: allocation shares are vectors.
+Random Forest and MLP support multi-output targets directly, but GBRT required wrapping with \texttt{MultiOutputRegressor}.
+This change is documented in \texttt{scripts/train\_models.py}.
+
+\section{Codebase and Reproducibility}
+To reproduce the results:
+\begin{enumerate}[leftmargin=*]
+    \item Install dependencies from \texttt{requirements.txt}.
+    \item Run \texttt{python -u main.py} (or run the scripts individually).
+\end{enumerate}
+Random seeds are fixed in training and evaluation scripts to ensure the same outputs are generated on repeated runs.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Supervised Learning Accuracy}
+Table~\ref{tab:train} reports MAE on the test split for the three supervised models.
+All models achieve very low error on allocation shares, and GBRT performs best in MAE.
+
+\begin{table}[H]
+\centering
+\caption{Test MAE for predicting oracle allocation shares ($N=3$ topics).}
+\label{tab:train}
+\begin{tabular}{lrr}
+\toprule
+Model & MAE (lower is better) & Multi-output wrapper? \\
+\midrule
+RF & 0.0107 & False \\
+GBRT & 0.0094 & True \\
+MLP & 0.0108 & False \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Policy-Level Performance}
+Table~\ref{tab:policies} summarizes mean score and mean regret (oracle minus achieved).
+Figures~\ref{fig:mean_score}--\ref{fig:regret_hist} visualize these results.
+
+\begin{table}[H]
+\centering
+\caption{Policy comparison on $n_{eval}=300$ instances (budget $B=40$).}
+\label{tab:policies}
+\begin{tabular}{lrrr}
+\toprule
+Policy & Mean score (higher) & Mean regret (oracle - achieved) & $n$ \\
+\midrule
+greedy & 2.8542 & -0.1968 & 300 \\
+uniform & 2.8416 & -0.1842 & 300 \\
+prop\_difficulty & 2.7368 & -0.0795 & 300 \\
+learned\_greedy\_gbrt & 2.4441 & 0.2132 & 300 \\
+learned\_gbrt & 1.6740 & 0.9834 & 300 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{fig_mean_score.png}
+\caption{Mean achieved score by policy.}
+\label{fig:mean_score}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{fig_mean_regret.png}
+\caption{Mean regret (oracle - achieved). Negative values indicate outperforming the discretized DP oracle.}
+\label{fig:mean_regret}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_oracle_vs_achieved.png}
+\caption{Oracle score vs achieved score. Points above the diagonal correspond to negative regret.}
+\label{fig:oracle_scatter}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_regret_hist.png}
+\caption{Regret distribution by policy.}
+\label{fig:regret_hist}
+\end{figure}
+
+\paragraph{Interpretation.}
+On these settings ($N=3$, $B=40$), the heuristic baselines \textbf{uniform} and \textbf{greedy} achieve the highest mean scores.
+The DP oracle (discretized) has an average score around $2.66$, while several heuristics exceed it, giving negative mean regret.
+This strongly suggests the DP oracle is too coarse for this parameter regime, and improving the oracle discretization would be the first step if we want regret to behave like a strict upper-bound gap.
+
+The learned policies show mixed behavior:
+\textbf{learned\_gbrt} performs poorly, likely because converting predicted shares into a fixed schedule can ignore the timing aspect introduced by forgetting (a good share vector is not necessarily a good \emph{sequence}).
+The hybrid \textbf{learned\_greedy\_gbrt} improves substantially by making decisions sequentially, but it still does not match the simpler baselines.
+Overall, the experiment demonstrates that \emph{supervised imitation of a planner is not sufficient by itself}---the learned policy needs a better sequence-level construction (or a training target that is closer to the control objective).
+
+\subsection{Limitations and Future Work}
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Oracle quality.} The DP uses discretization; increasing the grid resolution (or training directly on oracle action sequences) should reduce negative regret.
+    \item \textbf{Shares vs sequences.} The prediction target is a share vector. A more faithful approach would learn a \emph{policy} (next-topic choice) rather than an aggregate share.
+    \item \textbf{Robustness.} An easy extension is to test misspecification: evaluate policies when topic difficulties or decay rates are shifted at test time.
+\end{itemize}
+
+\section{Conclusion}
+I built a complete, reproducible simulator-based ML project for study-time allocation under forgetting and diminishing returns.
+The supervised models predict oracle allocation shares very accurately, but learned-policy performance depends critically on converting these predictions into good sequences.
+In the current experiments, simple heuristics outperform the discretized DP oracle and also outperform the learned policies, which highlights an important lesson for sequential problems: \textbf{model accuracy on static targets does not guarantee strong control performance}.
+The clean pipeline and plots make it straightforward to iterate on improved oracles and improved learned policy constructions.
+
+\section*{Appendix: AI Tools Used}
+I used ChatGPT as a debugging assistant (fixing multi-output regression errors, correcting regret sign, and helping generate report structure) and to draft explanations.
+All code was tested by running \texttt{python main.py} and verifying that the scripts generated the expected artifacts and figures.
+
+\begin{thebibliography}{9}
+\bibitem{sklearn}
+F. Pedregosa et al.
+\emph{Scikit-learn: Machine Learning in Python}.
+Journal of Machine Learning Research, 12:2825--2830, 2011.
+URL: \url{https://jmlr.org/papers/v12/pedregosa11a.html}.
+
+\bibitem{multioutput}
+scikit-learn documentation.
+\emph{MultiOutputRegressor}.
+URL: \url{https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.MultiOutputRegressor.html}.
+
+\bibitem{bellman}
+R. Bellman.
+\emph{Dynamic Programming}.
+Princeton University Press, 1957.
+
+\bibitem{ebbinghaus}
+H. Ebbinghaus.
+\emph{Memory: A Contribution to Experimental Psychology}.
+1885. (English translation reprinted widely.)
+
+\end{thebibliography}
+
+\end{document}

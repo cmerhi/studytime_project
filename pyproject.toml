@@ -1,0 +1,17 @@
+[project]
+name = "studytime-blotto"
+version = "0.1.0"
+description = "Learning optimal study-time allocation with simulated forgetting"
+authors = [{name="Charbel Merhi"}]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scikit-learn",
+    "pydantic",
+    "pyyaml",
+    "matplotlib",
+    "tqdm",
+]
+
+[project.urls]
+homepage = "https://example.com"
